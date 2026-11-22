@@ -12,6 +12,9 @@ import numpy as np
 WEIGHT_KEYS = ("norm", "norm_ratio", "relative_update")
 OPTIMIZER_KEYS = ("grad_rms", "momentum_rms", "momentum_hat_rms",
                   "sqrt_second_moment_hat_rms", "adam_direction_rms")
+UPDATE_KEYS = ("update_norm", "update_rms", "adam_step_rms", "relative_update")
+UPDATE_LABELS = ("Actual update L2", "Actual update RMS",
+                 "LR * Adam direction RMS", "Update L2 / pre-weight L2")
 
 
 def load_results(roots, optimizers):
@@ -46,14 +49,38 @@ def read_traces(path):
         reader = csv.reader(source)
         header = next(reader)
         keys = WEIGHT_KEYS + (OPTIMIZER_KEYS if all(k in header for k in OPTIMIZER_KEYS) else ())
-        indices = [header.index(k) for k in ("step", *keys)]
+        extra_keys = [k for k in ("update_norm", "update_rms", "adam_step_rms",
+                                  "weight_update_cosine") if k in header]
+        derived = {}
+        if "update_rms" not in header and {"update_norm", "numel"} <= set(header):
+            extra_keys.append("update_rms")
+            derived["update_rms"] = (header.index("update_norm"), header.index("numel"))
+        if "adam_step_rms" not in header and {"adam_direction_rms", "effective_lr"} <= set(header):
+            extra_keys.append("adam_step_rms")
+            derived["adam_step_rms"] = (header.index("adam_direction_rms"), header.index("effective_lr"))
+        keys += tuple(extra_keys)
+        indices = [(k, header.index(k) if k not in derived else None) for k in ("step", *keys)]
         name_index = header.index("parameter")
+        step_index = header.index("step")
+        has_grad_index = header.index("has_grad") if "has_grad" in header else None
         for row in reader:
-            by_name[row[name_index]].append(tuple(float(row[i]) for i in indices))
+            values = []
+            for key, index in indices:
+                if index is not None:
+                    value = float(row[index])
+                else:
+                    a, b = (float(row[i]) for i in derived[key])
+                    value = a / np.sqrt(b) if key == "update_rms" else a * b
+                    # No gradient means no Adam step, not an undefined step.
+                    if key == "adam_step_rms" and has_grad_index is not None:
+                        if float(row[step_index]) > 0 and row[has_grad_index] == "0":
+                            value = 0.0
+                values.append(value)
+            by_name[row[name_index]].append(values)
     return keys, {name: np.asarray(rows) for name, rows in by_name.items()}
 
 
-def plot_results(results, output):
+def plot_results(results, output, plot_kinds=("weights", "optimizer", "updates")):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     colors = {"adam": "tab:blue", "adam_s": "tab:orange", "shuffled": "tab:green",
@@ -83,35 +110,32 @@ def plot_results(results, output):
     fig.savefig(output / "loss.png", dpi=130)
     plt.close(fig)
     for name, runs in traces.items():
-        fig, axes = plt.subplots(3, 1, figsize=(9, 8), sharex=True)
-        for label, color, keys, entries in runs:
-            steps = entries[:, 0]
-            for axis, key in zip(axes, WEIGHT_KEYS):
-                axis.plot(steps, entries[:, 1 + keys.index(key)],
-                          label=label, color=color, alpha=0.7)
-                axis.set_ylabel(key)
-                axis.grid(alpha=0.2)
-        axes[0].set_title(name)
-        axes[0].legend(fontsize=7)
-        axes[-1].set_xlabel("Optimizer step")
-        fig.tight_layout()
-        fig.savefig(output / f"{name}.png", dpi=120)
-        plt.close(fig)
-        # 老版本 CSV 仍可绘制原有的三项指标。
-        optimizer_runs = [run for run in runs if "grad_rms" in run[2]]
-        if optimizer_runs:
-            fig, axes = plt.subplots(len(OPTIMIZER_KEYS), 1, figsize=(9, 11), sharex=True)
-            for label, color, keys, entries in optimizer_runs:
+        specs = {
+            "weights": (WEIGHT_KEYS, WEIGHT_KEYS, "", 8),
+            "optimizer": (OPTIMIZER_KEYS, OPTIMIZER_KEYS, "_optimizer", 11),
+            "updates": (UPDATE_KEYS, UPDATE_LABELS, "_updates", 10),
+        }
+        for kind in plot_kinds:
+            plot_keys, labels, suffix, height = specs[kind]
+            selected = [run for run in runs if all(k in run[2] for k in plot_keys)]
+            if not selected:
+                continue
+            fig, axes = plt.subplots(len(plot_keys), 1, figsize=(10, height), sharex=True)
+            for label, color, keys, entries in selected:
                 steps = entries[:, 0]
-                for axis, key in zip(axes, OPTIMIZER_KEYS):
+                for axis, key, ylabel in zip(axes, plot_keys, labels):
                     axis.plot(steps, entries[:, 1 + keys.index(key)],
                               label=label, color=color, alpha=0.7)
-                    axis.set_ylabel(key, fontsize=8)
+                    axis.set_ylabel(ylabel, fontsize=8)
                     axis.grid(alpha=0.2)
+            if kind == "updates":
+                # Set limits only after every optimizer has contributed to autoscaling.
+                for axis in axes:
+                    axis.set_ylim(bottom=0)
             axes[0].set_title(name)
             axes[0].legend(fontsize=7)
             axes[-1].set_xlabel("Optimizer step")
             fig.tight_layout()
-            fig.savefig(output / f"{name}_optimizer.png", dpi=120)
+            fig.savefig(output / f"{name}{suffix}.png", dpi=120)
             plt.close(fig)
     print(f"Figures: {output}", flush=True)

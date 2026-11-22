@@ -1,10 +1,11 @@
-"""固定步长的矩阵 × RMSNorm 四组机制实验；默认补跑 B/C，复用配对 A/D。"""
+"""固定步长四组实验：--fresh 同机重跑 A/B/C/D；--reference 配对复用旧 A/D。"""
 import argparse
 from dataclasses import asdict
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import shutil
 import sys
@@ -32,6 +33,37 @@ def parameter_hash(model):
         digest.update(name.encode())
         digest.update(p.detach().cpu().numpy().tobytes())
     return digest.hexdigest()
+
+
+FRESH_DEFAULTS = dict(steps=6104, batch_size=8, accumulation=4, length=256,
+                      eval_every=100, eval_batches=32, trace_every=1, threads=4,
+                      layers=6, hidden_dim=256, intermediate_dim=688, heads=4)
+
+
+def prepare_fresh(args):
+    """Independent four-arm replication; verify prepared data without old results."""
+    settings = {key: getattr(args, key) if getattr(args, key) is not None else value
+                for key, value in FRESH_DEFAULTS.items()}
+    settings.update(seeds=args.seeds or [42, 43, 44], shuffle_seed=1000)
+    metadata = read_json(args.data_dir / "metadata.json")
+    arrays = {}
+    for split in ("train", "validation", "test"):
+        tokens = np.load(args.data_dir / f"{split}.npy", mmap_mode="r")
+        if tokens.ndim != 1 or tokens.dtype.kind not in "iu" or len(tokens) <= settings["length"]:
+            raise ValueError(f"Invalid or too-short prepared token array: {split}")
+        if (len(tokens) != metadata["token_counts"][split]
+                or hashlib.sha256(tokens).hexdigest() != metadata["sha256"][split]):
+            raise ValueError(f"Token file hash/count differs from metadata: {split}")
+        if tokens.min() < 0 or tokens.max() >= metadata["vocab_size"]:
+            raise ValueError(f"Token ID outside vocabulary: {split}")
+        arrays[split] = tokens
+    tokenizer_path = args.data_dir / "tokenizer.json"
+    if hashlib.sha256(tokenizer_path.read_bytes()).hexdigest() != metadata["tokenizer_sha256"]:
+        raise ValueError("Tokenizer hash differs from metadata")
+    config = ModelConfig(vocab_size=metadata["vocab_size"], hidden_dim=settings["hidden_dim"],
+                         intermediate_dim=settings["intermediate_dim"], num_heads=settings["heads"],
+                         layer_types=("softmax",) * settings["layers"])
+    return settings, config, arrays
 
 
 def verify_reference(reference, data_dir):
@@ -99,19 +131,33 @@ def verify_reference(reference, data_dir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--reference", type=Path)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--reference", type=Path)
+    modes.add_argument("--fresh", action="store_true", help="Train all four arms without old results")
+    modes.add_argument("--smoke", action="store_true", help="Synthetic data, all four arms, CPU by default")
     parser.add_argument("--data-dir", type=Path, default=ROOT / "data/processed/tinystories")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--device", default="cuda")
-    parser.add_argument("--arms", choices=list(ARMS), nargs="+", default=["B", "C"])
-    parser.add_argument("--smoke", action="store_true", help="Synthetic data, all four arms, CPU by default")
+    parser.add_argument("--arms", choices=list(ARMS), nargs="+",
+                        help="Reference mode defaults to B C; fresh mode requires all four")
+    for key, value in FRESH_DEFAULTS.items():
+        parser.add_argument("--" + key.replace("_", "-"), type=int,
+                            help=f"Fresh mode only (default {value})")
+    parser.add_argument("--seeds", type=int, nargs="+", help="Fresh mode only (default 42 43 44)")
     parser.add_argument("--no-plots", action="store_true")
     args = parser.parse_args()
-    if len(set(args.arms)) != len(args.arms):
+    if args.arms and len(set(args.arms)) != len(args.arms):
         parser.error("--arms must not contain duplicates")
+    overrides = [key for key in FRESH_DEFAULTS if getattr(args, key) is not None]
+    if not args.fresh and (overrides or args.seeds is not None):
+        parser.error("Training/model overrides are only allowed with --fresh; reference settings stay fixed")
+    if any(getattr(args, key) <= 0 for key in overrides):
+        parser.error("Training/model settings must be positive")
+    if args.seeds and (len(set(args.seeds)) != len(args.seeds) or min(args.seeds) < 0):
+        parser.error("Use distinct nonnegative seeds")
+    if args.fresh and args.arms is not None and set(args.arms) != set(ARMS):
+        parser.error("--fresh requires all four arms A B C D on the new server")
     reference = args.reference.resolve() if args.reference else None
-    if not args.smoke and reference is None:
-        parser.error("Real-data runs need --reference to verify pairing")
     if args.smoke:
         launch = dict(steps=8, batch_size=2, accumulation=1, length=32,
                       eval_every=4, eval_batches=2, trace_every=1, threads=4,
@@ -124,9 +170,13 @@ def main():
         baseline, checks = {}, []
         arms = list(ARMS)
         device = "cpu" if args.device == "cuda" and not torch.cuda.is_available() else args.device
+    elif args.fresh:
+        launch, config, arrays = prepare_fresh(args)
+        baseline, checks = {}, []
+        arms, device = list(ARMS), args.device
     else:
         launch, config, arrays, baseline, checks = verify_reference(reference, args.data_dir)
-        arms, device = args.arms, args.device
+        arms, device = args.arms or ["B", "C"], args.device
     torch.set_num_threads(launch["threads"])
     torch.use_deterministic_algorithms(True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S-%f")
@@ -134,7 +184,11 @@ def main():
     output = (args.output or ROOT / "outputs/metrics" / f"{prefix}-{stamp}").resolve()
     output.mkdir(parents=True, exist_ok=False)
     protocol = dict(
-        experiment="matrix_x_rmsnorm_fixed_lr", reference=str(reference),
+        experiment="matrix_x_rmsnorm_fixed_lr", reference=str(reference) if reference else None,
+        fresh=args.fresh,
+        runtime=dict(python=sys.version, platform=platform.platform(), torch=str(torch.__version__),
+                     cuda_runtime=torch.version.cuda,
+                     gpu=torch.cuda.get_device_name(device) if str(device).startswith("cuda") else None),
         smoke=args.smoke, device=device, arms_trained=arms,
         arms={a: dict(optimizer=k, base_lr=lr, matrix_lr="0.03 * initial_rms" if a in ("B","D") else 0.001,
                        norm_lr=0.03 if a in ("C","D") else 0.001) for a,(k,lr) in ARMS.items()},

@@ -18,13 +18,17 @@ def main():
     parser.add_argument("--optimizers", nargs="+", choices=OPTIMIZERS,
                         default=["adam", "adam_s"])
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--plot-kinds", nargs="+", choices=["weights", "optimizer", "updates"],
+                        default=["weights", "optimizer", "updates"],
+                        help="Per-tensor figures to generate; loss is always included")
     args = parser.parse_args()
     results = load_results(args.runs, args.optimizers)
     output = args.output or args.runs[0] / ("figures_" + "_".join(args.optimizers))
     print(f"Plotting {len(results)} runs into {output}", flush=True)
-    plot_results(results, output)
+    plot_results(results, output, plot_kinds=args.plot_kinds)
     (output / "plot_manifest.json").write_text(json.dumps({
         "runs": [str(p.resolve()) for p in args.runs], "optimizers": args.optimizers,
+        "plot_kinds": args.plot_kinds,
         "selected": [{k: r[k] for k in ("optimizer", "seed", "lr", "initial_sha256", "path")}
                      for r in results],
     }, indent=2), encoding="utf-8")

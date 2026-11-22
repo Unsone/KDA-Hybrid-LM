@@ -16,6 +16,7 @@ Environment options:
   TORCH_BACKEND=cu126     Official wheel channel; cpu, cu128, cu130 also supported
   TORCH_BACKEND=existing Keep PyTorch already installed inside VENV_DIR
   TORCH_VERSION=2.9.1     PyTorch version (must support the chosen channel)
+  TORCH_EXTRA_INDEX_URL=https://pypi.org/simple  Fallback for dependencies such as Triton
   PIP_INDEX_URL=...       Optional mirror for non-PyTorch dependencies
 HELP
     exit 0
@@ -60,8 +61,14 @@ PY="$VENV_DIR/bin/python"
 if [[ "$TORCH_BACKEND" == existing ]]; then
     "$PY" -c 'import torch; print("Keeping PyTorch", torch.__version__)'
 elif [[ "$TORCH_BACKEND" == cpu || "$TORCH_BACKEND" =~ ^cu[0-9]+$ ]]; then
-    "$PY" -m pip install "torch==$TORCH_VERSION" \
-        --index-url "https://download.pytorch.org/whl/$TORCH_BACKEND"
+    # Pin the wheel flavor so an extra index cannot silently select a different CUDA build.
+    TORCH_WHEEL_VERSION="$TORCH_VERSION"
+    if [[ "$TORCH_WHEEL_VERSION" != *+* ]]; then
+        TORCH_WHEEL_VERSION="${TORCH_WHEEL_VERSION}+${TORCH_BACKEND}"
+    fi
+    "$PY" -m pip install "torch==$TORCH_WHEEL_VERSION" \
+        --index-url "https://download.pytorch.org/whl/$TORCH_BACKEND" \
+        --extra-index-url "${TORCH_EXTRA_INDEX_URL:-https://pypi.org/simple}"
 else
     echo "Invalid TORCH_BACKEND: $TORCH_BACKEND; use cpu, cu126, cu128, cu130 or existing." >&2
     exit 1

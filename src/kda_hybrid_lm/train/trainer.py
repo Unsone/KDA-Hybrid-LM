@@ -69,7 +69,9 @@ class WeightTrace:
             "grad_norm", "grad_rms", "momentum_norm", "momentum_rms",
             "momentum_hat_norm", "momentum_hat_rms", "second_moment_norm",
             "second_moment_rms", "second_moment_hat_norm", "sqrt_second_moment_hat_rms",
-            "adam_direction_norm", "adam_direction_rms", "effective_lr",
+            "adam_direction_norm", "adam_direction_rms",
+            "update_rms", "adam_step_norm", "adam_step_rms",
+            "weight_update_dot", "weight_update_cosine", "effective_lr",
         ])
         self.write(0)
 
@@ -81,11 +83,17 @@ class WeightTrace:
         norms = torch.stack([p.detach().float().norm() for p in self.weights.values()])
         ratio = torch.where(self.initial > 0, norms / self.initial, float("nan"))
         previous = delta = relative = torch.full_like(norms, float("nan"))
+        weight_update_dot = weight_update_cosine = torch.full_like(norms, float("nan"))
         if before is not None:
             previous = torch.stack([p.norm() for p in before])
-            delta = torch.stack([(p.detach().float() - old).norm()
-                                 for p, old in zip(self.weights.values(), before)])
+            changes = [p.detach().float() - old for p, old in zip(self.weights.values(), before)]
+            delta = torch.stack([change.norm() for change in changes])
             relative = torch.where(previous > 0, delta / previous, float("nan"))
+            weight_update_dot = torch.stack([(old * change).sum()
+                                             for old, change in zip(before, changes)])
+            cosine_denominator = previous * delta
+            weight_update_cosine = torch.where(
+                cosine_denominator > 0, weight_update_dot / cosine_denominator, float("nan"))
         rows = []
         parameter_steps = []
         for i, p in enumerate(self.weights.values()):
@@ -109,11 +117,18 @@ class WeightTrace:
                 denominator_rms = v_hat.mean().sqrt()
                 if p.grad is not None:
                     direction_norm = (m_hat / (v_hat.sqrt() + group["eps"])).norm()
+            # Formula update includes the tensor's LR (and hence Adam-S's s).
+            # A missing gradient skips Adam entirely, even if old moments exist.
+            adam_step_norm = direction_norm * group["lr"]
+            if before is not None and p.grad is None:
+                adam_step_norm = zero
             rows.append(torch.stack([
                 norms[i], ratio[i], relative[i], norms[i] / root_n, previous[i], delta[i],
                 grad, grad / root_n, m_norm, m_norm / root_n,
                 m_hat_norm, m_hat_norm / root_n, v_norm, v_norm / root_n,
                 v_hat_norm, denominator_rms, direction_norm, direction_norm / root_n,
+                delta[i] / root_n, adam_step_norm, adam_step_norm / root_n,
+                weight_update_dot[i], weight_update_cosine[i],
             ]))
         # 批量搬到 CPU，避免对每个统计量单独触发 GPU 同步。
         values = torch.stack(rows).cpu().tolist()
