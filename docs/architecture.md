@@ -2,7 +2,7 @@
 
 ## 当前边界
 
-已实现 `mixers/`、`modules/` 与 `models/`：完整 LM、损失、混合缓存及贪心生成已可运行。最小 LM 训练、三种 Adam 步长分配、文本预处理与绘图已接入，见 [启动指南](launch_training.md)。完整 MQAR 管线、配置文件加载以及 kernels 仍待实现。模型接口与初始化见 [模型实验准备](model_optimizer_experiment.md)。目录存在不等于功能可运行。
+已实现五种 Mixer、基础 modules、完整混合 LM 与最小 FP32 训练管线。训练使用标准 Adam，可通过 --layer-types 指定层布局，支持梯度累积、固定验证、最终检查点与损失绘图。MQAR、配置文件加载、分块、Triton GPU 验收与正式实验仍待完成。见 [开发状态](project_status.md) 和 [训练指南](launch_training.md)。
 
 ## Mixer 接口
 
@@ -58,21 +58,23 @@ scripts/train_*.py
   → 配置与随机种子
   → 数据批次
   → Embedding / Block / 输出头
-  → tasks 中的标签对齐与损失
+  → HybridLM 中的标签对齐与损失
   → loss.backward()
-  → optimizer.step() / 学习率调度
+  → optimizer.step()（调度待实现）
   → 日志、定期验证、检查点
 ```
 
-- `data/`：真实文本读取、分词、缓存与 packing。
-- `tasks/`：MQAR/needle 样例、查询标签、LM 目标与损失。下一 token 标签移位只做一次。
+- 当前预处理在 `scripts/prepare_data.py`，采样在 `train/trainer.py`；`data/` 通用模块待实现。
+- `tasks/`：MQAR 草稿及其它任务占位；当前 LM 损失在 `HybridLM`。下一 token 标签移位只做一次。
 - `models/`：模型配置、网络组装、生成与状态容器。
-- `train/`：训练循环、优化器、调度、检查点。
-- `evaluation/`：验证指标；`experiments/`：批量实验和汇总；`bench/`：性能测量。
-- `utils/`：配置合并、种子、日志、环境记录。
+- `train/`：训练循环、标准 Adam、损失图；检查点保存在训练器中，独立调度/续训模块待实现。
+- `evaluation/`、`experiments/`、`bench/`：独立指标、批量实验和性能基准待实现。
+- `utils/`：通用工具待实现，目前种子、日志和配置记录在训练入口及训练器中。
 
 ## kernels 的后续作用
 
-当前数学计算直接位于各 Mixer 的 forward。后续提取 kernels，是为同一投影网络替换递推、分块和 Triton 实现，独立对拍、测速；不是因为 PyTorch 运算必须放在 kernels 中。
+默认 PyTorch 数学计算仍位于各 Mixer 的 forward，三种 Triton 递推前向已抽取到 kernels/triton。后续继续提取 kernels，是为同一投影网络替换递推、分块和 Triton 实现，独立对拍、测速；不是因为 PyTorch 运算必须放在 kernels 中。
 
 学习阶段允许适量重复，让状态更新清楚可见。当前编程约定是简洁、少防御性分支，不为减少行数引入晦涩表达；递推核心统一使用四维行向量，保留单 token 的时间维，不使用 squeeze/unsqueeze。
+
+DeltaNet/GDN/KDA 已增加可选 Triton 推理后端，默认仍为 torch，见 [接口与限制](triton.md)。Triton 路径不支持反向；分块 kernels 仍占位。

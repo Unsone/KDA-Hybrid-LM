@@ -11,7 +11,7 @@ bash start_training.sh smoke
 
 安装器创建项目内 `.venv`（venv 或 Conda prefix），安装 PyTorch **2.9.1 / CUDA 12.6** 和固定的 Linux 训练依赖，安装当前项目，并执行依赖检查及 CUDA 矩阵乘法检查。Conda 自动创建时显式使用 conda-forge。默认不读取 Windows 本机的 `requirements.txt`，项目安装元数据也不再要求该文件中本机的 PyTorch 版本。
 
-`smoke` 使用内置合成句子快速验证三种优化器、搜索、复验、检查点和绘图，不下载语料，也不是正式结果。安装和启动均无需手动激活虚拟环境。
+`smoke` 使用内置合成句子快速验证模型训练、验证、检查点和损失绘图，不下载语料，也不是正式结果。安装和启动均无需手动激活虚拟环境。
 
 ## 安装选项
 
@@ -68,10 +68,10 @@ PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple bash scripts/setup_linux.
 bash start_training.sh prepare --download
 
 # 先测真实数据上的显存、吞吐和损失
-bash start_training.sh train --device cuda --steps 100 --optimizer adam --lr 0.001
+bash start_training.sh train --device cuda --steps 100 --lr 0.001
 
-# 等预算 LR 搜索 + Adam / Adam-S / shuffled 各三个种子的复验
-bash start_training.sh compare --device cuda
+# 指定混合层布局，先以单种子短训练验收
+bash start_training.sh train --device cuda --steps 100 --seeds 42 --layer-types gdn gdn gdn softmax
 ```
 
 已有本地数据时，使用以下命令替代下载步骤。数据必须为以 `<|endoftext|>` 分隔故事的原版 TXT 格式：
@@ -82,12 +82,12 @@ bash start_training.sh prepare \
   --valid-text /path/to/TinyStories-valid.txt
 ```
 
-默认正式配置为六层约 900 万参数的纯 Transformer，每步 8192 个目标 token；每臂五个 LR 候选、搜索每次约 500 万 token、正式复验每次约 5000 万 token。当前使用 FP32、恒定学习率、无 weight decay。完整口径见 [训练指南](launch_training.md)。
+默认正式配置为六层约 900 万参数的纯 Transformer，每步 8192 个目标 token；默认三个种子，每个约 5000 万 token；初次验收应显式指定 --steps 100 --seeds 42。当前使用 FP32、恒定学习率、无 weight decay。完整口径见 [训练指南](launch_training.md)。
 
 显存不足时可以保持有效 batch 不变：
 
 ```bash
-bash start_training.sh compare --device cuda --batch-size 4 --accumulation 8
+bash start_training.sh train --device cuda --batch-size 4 --accumulation 8
 ```
 
 ## 后台运行与输出
@@ -96,13 +96,13 @@ SSH 断开后仍需继续训练时，在后台运行：
 
 ```bash
 mkdir -p outputs/logs
-nohup bash start_training.sh compare --device cuda \
-  > outputs/logs/adam-comparison.log 2>&1 < /dev/null &
+nohup bash start_training.sh train --device cuda \
+  > outputs/logs/hybrid-training.log 2>&1 < /dev/null &
 echo "PID: $!"
-tail -f outputs/logs/adam-comparison.log
+tail -f outputs/logs/hybrid-training.log
 ```
 
-终端或日志会打印具体输出目录。`outputs/metrics/compare-时间戳/` 内包含 `summary.json`、LR 搜索记录、各次运行的 `metrics.jsonl`、`weights.csv`、`last.pt`，以及 `figures/` 的损失和逐权重曲线。首次训练之前先检查 smoke 和真实数据短试跑；当前没有中断续训入口，`last.pt` 在单次运行结束时保存，长实验更适合放在稳定会话中。
+终端或日志会打印具体输出目录。outputs/metrics/train-时间戳/ 内包含配置与源码快照、summary.json、seed 子目录的损失日志及 last.pt，以及 figures/loss.png。首次训练之前先检查 smoke 和真实数据短试跑；当前只在单次运行结束时保存检查点，尚无中断续训入口。
 
 验证代码：
 

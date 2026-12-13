@@ -11,15 +11,11 @@ export PYTHONUNBUFFERED=1
 export MPLBACKEND=Agg
 
 case "${1:-}" in
-    theory)
-        shift
-        exec "$PY" "$ROOT/scripts/run_theory_control.py" "$@"
-        ;;
     prepare)
         shift
         exec "$PY" "$ROOT/scripts/prepare_data.py" "$@"
         ;;
-    smoke|compare|train)
+    smoke|train)
         mode=$1
         shift
         exec "$PY" "$ROOT/scripts/train_lm.py" --mode "$mode" "$@"

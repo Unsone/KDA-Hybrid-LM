@@ -1,10 +1,14 @@
 # 文档索引
 
-本仓库处于“组件实现已完成，端到端训练待建设”阶段。文档将已实现行为、实验计划和待测结果分别说明，状态核对日期为 2026-11-16。
+当前为“递推组件和混合 LM 已实现，最小训练可用，研究实验尚未闭环”阶段，核对日期为 2026-12-14。
 
 | 文档 | 阅读目的 |
 |---|---|
 | [项目介绍](../README.md) | 目标、当前状态、快速开始与路线 |
+| [triton.md](triton.md) | Triton 前向接口、GPU 对拍与基准命令 |
+| [project_status.md](project_status.md) | 原始计划对照、真实进度与下一步 |
+| [launch_training.md](launch_training.md) | 指定架构、训练与输出 |
+| [linux_server.md](linux_server.md) | Linux 安装、数据准备与后台训练 |
 | [architecture.md](architecture.md) | 模块职责、接口、状态与训练依赖 |
 | [math.md](math.md) | 五种 Mixer 与基础模块的计算含义 |
 | [environment.md](environment.md) | 本机安装、运行测试、远程计算安排 |

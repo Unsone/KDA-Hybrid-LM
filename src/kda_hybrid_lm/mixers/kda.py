@@ -59,37 +59,41 @@ class KDA(TokenMixer):
         alpha = torch.sigmoid(alpha_logits)
         alpha = self._split_heads(alpha, batch, length)
 
-        if state is None:
-            state = torch.zeros(
-                batch, self.num_heads, self.head_dim, self.head_dim,
-                device=x.device, dtype=torch.float32,
-            )
+        if self.backend == "triton":
+            from kda_hybrid_lm.kernels.triton import kda
+            output, state = kda(q, k, v, beta, alpha, state)
+        else:
+            if state is None:
+                state = torch.zeros(
+                    batch, self.num_heads, self.head_dim, self.head_dim,
+                    device=x.device, dtype=torch.float32,
+                )
 
-        outputs = []
-        for t in range(length):
-            q_t = q[:, :, t:t+1, :]
-            k_t = k[:, :, t:t+1, :]
-            v_t = v[:, :, t:t+1, :]
-            beta_t = beta[:, :, t:t+1, :]
-            alpha_t = alpha[:, :, t:t+1, :]
+            outputs = []
+            for t in range(length):
+                q_t = q[:, :, t:t+1, :]
+                k_t = k[:, :, t:t+1, :]
+                v_t = v[:, :, t:t+1, :]
+                beta_t = beta[:, :, t:t+1, :]
+                alpha_t = alpha[:, :, t:t+1, :]
 
-            # alpha_t: [B,H,1,D]，沿 value 维（行）广播、逐列乘各自的系数，
-            # 等价于 S <- S @ diag(alpha_t)：每个 key 坐标独立衰减。
-            state = state * alpha_t
+                # alpha_t: [B,H,1,D]，沿 value 维（行）广播、逐列乘各自的系数，
+                # 等价于 S <- S @ diag(alpha_t)：每个 key 坐标独立衰减。
+                state = state * alpha_t
 
-            # 根据衰减后的状态计算误差，再进行 delta 修正。
-            memory_for_reading = state.transpose(2, 3)
-            prediction = torch.matmul(k_t, memory_for_reading)
-            error = v_t - prediction
-            correction = beta_t * error
-            correction_column = correction.transpose(2, 3)
-            update = torch.matmul(correction_column, k_t)
-            state = state + update
-            memory_for_reading = state.transpose(2, 3)
-            output_t = torch.matmul(q_t, memory_for_reading)
-            outputs.append(output_t)
+                # 根据衰减后的状态计算误差，再进行 delta 修正。
+                memory_for_reading = state.transpose(2, 3)
+                prediction = torch.matmul(k_t, memory_for_reading)
+                error = v_t - prediction
+                correction = beta_t * error
+                correction_column = correction.transpose(2, 3)
+                update = torch.matmul(correction_column, k_t)
+                state = state + update
+                memory_for_reading = state.transpose(2, 3)
+                output_t = torch.matmul(q_t, memory_for_reading)
+                outputs.append(output_t)
 
-        output = torch.cat(outputs, dim=2)
+            output = torch.cat(outputs, dim=2)
         output = output.transpose(1, 2)
         output = output.reshape(batch, length, dim)
         output = output.to(x.dtype)

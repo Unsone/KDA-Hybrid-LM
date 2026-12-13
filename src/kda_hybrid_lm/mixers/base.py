@@ -12,6 +12,7 @@ class TokenMixer(nn.Module):
         bias: bool = False,
     ):
         super().__init__()
+        self.backend = "torch"
         self.num_heads = num_heads
         self.head_dim = hidden_dim // num_heads
         self.q_proj = nn.Linear(hidden_dim, hidden_dim, bias=bias)

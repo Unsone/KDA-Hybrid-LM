@@ -15,23 +15,18 @@ import numpy as np
 import torch
 
 from kda_hybrid_lm.models import ModelConfig
-from kda_hybrid_lm.train.optim import OPTIMIZERS
+from kda_hybrid_lm.models.config import MIXER_TYPES
 from kda_hybrid_lm.train.trainer import evaluate, run_training
 
 
 def parser():
-    p = argparse.ArgumentParser(description="Adam / Adam-S / shuffled / theoretical-RMS experiment")
-    p.add_argument("--mode", choices=["smoke", "compare", "train"], default="smoke")
+    p = argparse.ArgumentParser(description="Train a configurable hybrid language model")
+    p.add_argument("--mode", choices=["smoke", "train"], default="smoke")
     p.add_argument("--data-dir", type=Path, default=ROOT / "data/processed/tinystories")
     p.add_argument("--output", type=Path)
     p.add_argument("--device", default="auto")
     p.add_argument("--steps", type=int)
-    p.add_argument("--search-steps", type=int)
     p.add_argument("--seeds", type=int, nargs="+")
-    p.add_argument("--tune-seed", type=int, default=7)
-    p.add_argument("--shuffle-seed", type=int, default=1000)
-    p.add_argument("--adam-lrs", type=float, nargs="+", default=[1e-4, 3e-4, 1e-3, 3e-3, 1e-2])
-    p.add_argument("--scaled-lrs", type=float, nargs="+", default=[3e-3, 1e-2, 3e-2, 1e-1, 3e-1])
     p.add_argument("--batch-size", type=int)
     p.add_argument("--accumulation", type=int)
     p.add_argument("--length", type=int)
@@ -41,12 +36,9 @@ def parser():
     p.add_argument("--heads", type=int, default=4)
     p.add_argument("--eval-every", type=int)
     p.add_argument("--eval-batches", type=int)
-    p.add_argument("--trace-every", type=int, default=1)
     p.add_argument("--threads", type=int, default=4)
-    p.add_argument("--optimizer", choices=OPTIMIZERS, default="adam")
-    p.add_argument("--optimizers", choices=OPTIMIZERS, nargs="+",
-                   default=["adam", "adam_s", "shuffled"],
-                   help="Arms to tune and repeat in compare/smoke; each gets the same search budget")
+    p.add_argument("--layer-types", choices=MIXER_TYPES, nargs="+",
+                   help="One Mixer per layer; overrides --layers")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--no-plots", action="store_true")
     return p
@@ -57,7 +49,6 @@ def _apply_defaults(args, p):
     if smoke:
         defaults = {
             "steps": 8,
-            "search_steps": 3,
             "batch_size": 2,
             "accumulation": 1,
             "length": 32,
@@ -70,7 +61,6 @@ def _apply_defaults(args, p):
     else:
         defaults = {
             "steps": 6104,
-            "search_steps": 611,
             "batch_size": 8,
             "accumulation": 4,
             "length": 256,
@@ -85,21 +75,15 @@ def _apply_defaults(args, p):
             setattr(args, key, value)
     if not args.seeds:
         if smoke:
-            args.seeds = [42, 43]
+            args.seeds = [42]
         else:
             args.seeds = [42, 43, 44]
-    positive_options = list(defaults) + ["trace_every", "threads"]
+    positive_options = list(defaults) + ["threads"]
     for key in positive_options:
         if getattr(args, key) <= 0:
             p.error(f"--{key.replace('_', '-')} must be positive")
-    if len(args.seeds) != len(set(args.seeds)) or args.tune_seed in args.seeds:
-        p.error("Use distinct repeat seeds excluding --tune-seed")
-    if len(args.optimizers) != len(set(args.optimizers)):
-        p.error("--optimizers must not contain duplicates")
-    if not smoke and len(args.adam_lrs) != len(args.scaled_lrs):
-        p.error("Adam and scaled optimizers need equal numbers of LR candidates")
-    if min(args.adam_lrs + args.scaled_lrs + [args.lr]) <= 0:
-        p.error("Learning rates must be positive")
+    if args.lr <= 0:
+        p.error("Learning rate must be positive")
     return smoke
 
 
@@ -154,52 +138,17 @@ def _prepare_output(args, device, smoke):
     return output
 
 
-def _run_experiment(args, config, train, valid, device, output, smoke):
-    common = dict(config=config, train=train, valid=valid, batch_size=args.batch_size,
-                  accumulation=args.accumulation, length=args.length, eval_every=args.eval_every,
-                  eval_batches=args.eval_batches, device=device, trace_every=args.trace_every)
-
-    def run(folder, kind, lr, seed, steps):
-        return run_training(output_dir=output / folder, kind=kind, lr=lr, seed=seed,
-                            shuffle_seed=args.shuffle_seed + seed, steps=steps, **common)
-
+def _run_experiment(args, config, train, valid, device, output):
     results = []
-    if args.mode == "train":
-        results.append(run("train", args.optimizer, args.lr, args.seeds[0], args.steps))
-    else:
-        grids = {}
-        for kind in args.optimizers:
-            if smoke:
-                learning_rate = 0.03
-                if kind == "adam":
-                    learning_rate = 0.003
-                grids[kind] = [learning_rate]
-            elif kind == "adam":
-                grids[kind] = args.adam_lrs
-            else:
-                grids[kind] = args.scaled_lrs
-        selected = {}
-        searches = []
-        for kind, lrs in grids.items():
-            candidates = []
-            for i, lr in enumerate(lrs):
-                folder = f"search/{kind}-{i}"
-                try:
-                    candidate = run(folder, kind, lr, args.tune_seed, args.search_steps)
-                    candidates.append(candidate)
-                    searches.append(candidate)
-                except FloatingPointError as error:
-                    failure = dict(optimizer=kind, lr=lr, error=str(error))
-                    searches.append(failure)
-                    (output / folder / "failure.json").write_text(json.dumps(failure), encoding="utf-8")
-                (output / "search.json").write_text(json.dumps(searches, indent=2), encoding="utf-8")
-            if not candidates:
-                raise RuntimeError(f"All {kind} candidates diverged; inspect {output}")
-            selected[kind] = min(candidates, key=lambda r: r["validation"]["nll"])["lr"]
-        (output / "selected_lrs.json").write_text(json.dumps(selected, indent=2), encoding="utf-8")
-        for seed in args.seeds:
-            for kind, lr in selected.items():
-                results.append(run(f"repeat/{kind}-seed{seed}", kind, lr, seed, args.steps))
+    for seed in args.seeds:
+        result = run_training(
+            config, train, valid, output / f"seed{seed}",
+            lr=args.lr, seed=seed, steps=args.steps,
+            batch_size=args.batch_size, accumulation=args.accumulation,
+            length=args.length, eval_every=args.eval_every,
+            eval_batches=args.eval_batches, device=device,
+        )
+        results.append(result)
     return results
 
 
@@ -232,10 +181,10 @@ def main():
         hidden_dim=args.hidden_dim,
         intermediate_dim=args.intermediate_dim,
         num_heads=args.heads,
-        layer_types=("softmax",) * args.layers,
+        layer_types=tuple(args.layer_types or ["softmax"] * args.layers),
     )
     output = _prepare_output(args, device, smoke)
-    results = _run_experiment(args, config, train, valid, device, output, smoke)
+    results = _run_experiment(args, config, train, valid, device, output)
     _evaluate_final_runs(results, config, test, args, device)
     (output / "summary.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     print(f"Completed. Results: {output / 'summary.json'}", flush=True)
